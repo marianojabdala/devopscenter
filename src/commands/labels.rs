@@ -25,6 +25,36 @@ fn label_rows(pod: &Pod) -> Vec<[String; 2]> {
     }
 }
 
+pub(crate) fn labels_of(pod: &Pod) -> Output {
+    Output::table(["Key", "Value"], label_rows(pod))
+}
+
+pub(crate) async fn labels_matching(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name_filter: &str,
+) -> Result<Output> {
+    let pods = list_pods(ctx, namespace).await?;
+    Ok(matching_table(&pods, namespace, name_filter))
+}
+
+fn matching_table(pods: &[Pod], namespace: &str, name_filter: &str) -> Output {
+    let matches = filter_by_name(pods, name_filter);
+    if matches.is_empty() {
+        return Output::Text(format!("No pods match {name_filter:?} in {namespace}"));
+    }
+    let rows: Vec<[String; 3]> = matches
+        .into_iter()
+        .flat_map(|pod| {
+            let name = pod.metadata.name.clone().unwrap_or_default();
+            label_rows(pod)
+                .into_iter()
+                .map(move |[k, v]| [name.clone(), k, v])
+        })
+        .collect();
+    Output::table(["Pod", "Key", "Value"], rows)
+}
+
 pub struct PodLabels {
     pub namespace: String,
 }
@@ -48,26 +78,10 @@ impl Command for PodLabels {
 
         if is_index_selector(selector) {
             let (pod, _) = resolve(&pods, selector)?;
-            return Ok(Output::table(["Key", "Value"], label_rows(pod)));
+            return Ok(labels_of(pod));
         }
 
-        let matches = filter_by_name(&pods, selector);
-        if matches.is_empty() {
-            return Ok(Output::Text(format!(
-                "No pods match {selector:?} in {}",
-                self.namespace
-            )));
-        }
-        let rows: Vec<[String; 3]> = matches
-            .into_iter()
-            .flat_map(|pod| {
-                let name = pod.metadata.name.clone().unwrap_or_default();
-                label_rows(pod)
-                    .into_iter()
-                    .map(move |[k, v]| [name.clone(), k, v])
-            })
-            .collect();
-        Ok(Output::table(["Pod", "Key", "Value"], rows))
+        Ok(matching_table(&pods, &self.namespace, selector))
     }
 }
 

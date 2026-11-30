@@ -33,6 +33,19 @@ fn content_rows(cm: &ConfigMap) -> Vec<[String; 2]> {
     rows
 }
 
+/// `Ok(None)` if there is no such ConfigMap.
+pub(crate) async fn fetch_configmap(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Output>> {
+    let api: Api<ConfigMap> = Api::namespaced(ctx.client(), namespace);
+    Ok(api
+        .get_opt(name)
+        .await?
+        .map(|object| Output::table(["Key", "Value"], content_rows(&object))))
+}
+
 pub struct ConfigMapShow {
     pub namespace: String,
 }
@@ -49,14 +62,13 @@ impl Command for ConfigMapShow {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: configmap <name>".into()));
         };
-        let api: Api<ConfigMap> = Api::namespaced(ctx.client(), &self.namespace);
-        let Some(cm) = api.get_opt(name).await? else {
-            return Ok(Output::Text(format!(
+        let found = fetch_configmap(ctx, &self.namespace, name).await?;
+        Ok(found.unwrap_or_else(|| {
+            Output::Text(format!(
                 "ConfigMap {name:?} not found in {}",
                 self.namespace
-            )));
-        };
-        Ok(Output::table(["Key", "Value"], content_rows(&cm)))
+            ))
+        }))
     }
 }
 

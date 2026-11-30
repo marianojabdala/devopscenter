@@ -21,6 +21,23 @@ pub(crate) async fn list_pods(ctx: &ClusterClient, namespace: &str) -> Result<Ve
         .items)
 }
 
+/// The pod with exactly this name; a missing pod is an error.
+pub(crate) async fn find_pod(ctx: &ClusterClient, namespace: &str, name: &str) -> Result<Pod> {
+    pods_api(ctx, namespace)
+        .get_opt(name)
+        .await
+        .with_context(|| format!("getting pod {name}"))?
+        .ok_or_else(|| anyhow!("pod {name:?} not found in {namespace}"))
+}
+
+pub(crate) async fn delete_pod(ctx: &ClusterClient, namespace: &str, name: &str) -> Result<()> {
+    pods_api(ctx, namespace)
+        .delete(name, &DeleteParams::default())
+        .await
+        .with_context(|| format!("deleting pod {name}"))?;
+    Ok(())
+}
+
 /// Resolve a `"<pod_index>.<container_index>"` selector (container part
 /// optional) against a pod list. Mirrors Python `get_pod` + `get_container_name`.
 pub(crate) fn resolve<'a>(pods: &'a [Pod], selector: &str) -> Result<(&'a Pod, Option<String>)> {
@@ -335,10 +352,7 @@ impl Command for PodDelete {
             .name
             .clone()
             .ok_or_else(|| anyhow!("pod has no name"))?;
-        pods_api(ctx, &self.namespace)
-            .delete(&name, &DeleteParams::default())
-            .await
-            .with_context(|| format!("deleting pod {name}"))?;
+        delete_pod(ctx, &self.namespace, &name).await?;
         Ok(Output::Text(format!("pod/{name} deleted")))
     }
 }

@@ -63,6 +63,18 @@ impl Output {
     }
 }
 
+/// Reject names that would change the API path they are interpolated into
+/// (`../secrets/x`, `a?b`). Required for every name from an untrusted caller.
+pub(crate) fn check_name(kind: &str, name: &str) -> Result<()> {
+    let ok = !matches!(name, "" | "." | "..")
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    anyhow::ensure!(ok, "invalid {kind} name {name:?}");
+    Ok(())
+}
+
 /// A runnable verb. `args` is the whitespace-split remainder of the input line
 /// (`args[0]` is the verb itself), matching the Python `shlex.split` contract.
 #[async_trait::async_trait]
@@ -79,6 +91,28 @@ pub trait Command: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_name_rejects_path_and_query_characters() {
+        let long = "a".repeat(254);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../secrets/x",
+            "a?b",
+            "a#b",
+            "a%2f",
+            "a b",
+            &long,
+        ] {
+            assert!(check_name("pod", bad).is_err(), "{bad:?}");
+        }
+        for good in ["web-0", "my.config", "A_b", "0"] {
+            assert!(check_name("pod", good).is_ok(), "{good:?}");
+        }
+    }
 
     #[test]
     fn table_builds_headers_and_string_rows() {

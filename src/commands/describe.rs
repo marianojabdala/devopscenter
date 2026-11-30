@@ -228,6 +228,43 @@ pub(crate) fn describe_pod(pod: &Pod) -> String {
     out.trim_end().to_string()
 }
 
+pub(crate) async fn describe_with_events(
+    ctx: &ClusterClient,
+    namespace: &str,
+    pod: &Pod,
+) -> Result<Output> {
+    let mut text = describe_pod(pod);
+
+    // Best-effort: a pod described without RBAC on events still gets
+    // everything above, just no Events section.
+    if let (Some(pod_name), Ok(events)) = (
+        pod.metadata.name.as_deref(),
+        list_events(ctx, namespace).await,
+    ) {
+        let mut relevant: Vec<_> = events
+            .iter()
+            .filter(|e| e.involved_object.name.as_deref() == Some(pod_name))
+            .collect();
+        if !relevant.is_empty() {
+            relevant.sort_by_key(|e| last_seen_secs(e));
+            let now = age::now_secs();
+            let _ = write!(text, "\n\nEvents:\n");
+            for e in relevant {
+                let _ = writeln!(
+                    text,
+                    "  {:<8} {:<20} {:<6} {}",
+                    e.type_.as_deref().unwrap_or(""),
+                    e.reason.as_deref().unwrap_or(""),
+                    event_age(e, now),
+                    e.message.as_deref().unwrap_or(""),
+                );
+            }
+            text = text.trim_end().to_string();
+        }
+    }
+    Ok(Output::Text(text))
+}
+
 pub struct PodDescribe {
     pub namespace: String,
 }
@@ -246,37 +283,7 @@ impl Command for PodDescribe {
         };
         let pods = list_pods(ctx, &self.namespace).await?;
         let (pod, _) = resolve(&pods, selector)?;
-        let mut text = describe_pod(pod);
-
-        // Best-effort: a pod described without RBAC on events still gets
-        // everything above, just no Events section.
-        if let (Some(pod_name), Ok(events)) = (
-            pod.metadata.name.as_deref(),
-            list_events(ctx, &self.namespace).await,
-        ) {
-            let mut relevant: Vec<_> = events
-                .iter()
-                .filter(|e| e.involved_object.name.as_deref() == Some(pod_name))
-                .collect();
-            if !relevant.is_empty() {
-                relevant.sort_by_key(|e| last_seen_secs(e));
-                let now = age::now_secs();
-                let _ = write!(text, "\n\nEvents:\n");
-                for e in relevant {
-                    let _ = writeln!(
-                        text,
-                        "  {:<8} {:<20} {:<6} {}",
-                        e.type_.as_deref().unwrap_or(""),
-                        e.reason.as_deref().unwrap_or(""),
-                        event_age(e, now),
-                        e.message.as_deref().unwrap_or(""),
-                    );
-                }
-                text = text.trim_end().to_string();
-            }
-        }
-
-        Ok(Output::Text(text))
+        describe_with_events(ctx, &self.namespace, pod).await
     }
 }
 

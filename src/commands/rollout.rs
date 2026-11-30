@@ -45,6 +45,41 @@ pub(crate) fn status_line(dep: &Deployment) -> String {
     )
 }
 
+/// `(settled, message)`; gives up after ~60s.
+pub(crate) async fn wait_for_rollout(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name: &str,
+) -> Result<(bool, String)> {
+    let api: Api<Deployment> = Api::namespaced(ctx.client(), namespace);
+    for attempt in 0..MAX_POLLS {
+        let dep = api
+            .get(name)
+            .await
+            .with_context(|| format!("getting deployment {name}"))?;
+        if rollout_complete(&dep) {
+            return Ok((
+                true,
+                format!(
+                    "deployment {name} rolled out successfully ({})",
+                    status_line(&dep)
+                ),
+            ));
+        }
+        if attempt + 1 == MAX_POLLS {
+            return Ok((
+                false,
+                format!(
+                    "timed out after ~60s waiting for deployment {name} to roll out ({})",
+                    status_line(&dep)
+                ),
+            ));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    unreachable!("loop always returns before exhausting MAX_POLLS iterations")
+}
+
 pub struct RolloutStatus {
     pub namespace: String,
 }
@@ -61,27 +96,8 @@ impl Command for RolloutStatus {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: rollout <deployment-name>".into()));
         };
-        let api: Api<Deployment> = Api::namespaced(ctx.client(), &self.namespace);
-        for attempt in 0..MAX_POLLS {
-            let dep = api
-                .get(name)
-                .await
-                .with_context(|| format!("getting deployment {name}"))?;
-            if rollout_complete(&dep) {
-                return Ok(Output::Text(format!(
-                    "deployment {name} rolled out successfully ({})",
-                    status_line(&dep)
-                )));
-            }
-            if attempt + 1 == MAX_POLLS {
-                return Ok(Output::Text(format!(
-                    "timed out after ~60s waiting for deployment {name} to roll out ({})",
-                    status_line(&dep)
-                )));
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        unreachable!("loop always returns before exhausting MAX_POLLS iterations")
+        let (_, message) = wait_for_rollout(ctx, &self.namespace, name).await?;
+        Ok(Output::Text(message))
     }
 }
 

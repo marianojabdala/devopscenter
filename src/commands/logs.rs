@@ -8,8 +8,12 @@
 //! The Python version streams a non-follow log line by line; fetching the whole
 //! (finite) log and printing it is observably equivalent.
 
+use std::collections::VecDeque;
+
 use anyhow::{anyhow, Result};
 use futures::future::join_all;
+use futures::io::{AsyncBufRead, AsyncBufReadExt};
+use futures::stream::{self, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::LogParams;
 
@@ -75,6 +79,9 @@ fn apply_filter(text: &str, filter: Option<&str>) -> String {
         .join("\n")
 }
 
+/// Log requests in flight at once for a multi-pod MCP call.
+const CONCURRENT_LOGS: usize = 8;
+
 pub struct PodLogs {
     pub namespace: String,
 }
@@ -110,40 +117,212 @@ impl Command for PodLogs {
             return Ok(Output::Text(apply_filter(&text, filter)));
         }
 
-        let targets = matching_pod_containers(&pods, selector);
-        if targets.is_empty() {
+        let Some(combined) = fetch_matching(
+            ctx,
+            &self.namespace,
+            matching_pod_containers(&pods, selector),
+            previous,
+        )
+        .await
+        else {
             return Ok(Output::Text(format!(
                 "No pods match {selector:?} in {}",
                 self.namespace
             )));
-        }
+        };
+        Ok(Output::Text(apply_filter(&combined, filter)))
+    }
+}
 
-        let fetches = targets.into_iter().map(|(pod_name, container)| {
-            let ctx = ctx.clone();
-            let namespace = self.namespace.clone();
-            async move {
-                let text = fetch_log(
-                    &ctx,
-                    &namespace,
-                    &pod_name,
-                    Some(container.clone()),
-                    previous,
-                )
-                .await;
-                text.lines()
-                    .map(|line| format!("{pod_name}/{container}: {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        });
-        let combined = join_all(fetches)
+/// Every target's log with a `pod/container: ` prefix; `None` if no targets.
+async fn fetch_matching(
+    ctx: &ClusterClient,
+    namespace: &str,
+    targets: Vec<(String, String)>,
+    previous: bool,
+) -> Option<String> {
+    if targets.is_empty() {
+        return None;
+    }
+    let fetches = targets.into_iter().map(|(pod_name, container)| async move {
+        let text = fetch_log(ctx, namespace, &pod_name, Some(container.clone()), previous).await;
+        text.lines()
+            .map(|line| format!("{pod_name}/{container}: {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Some(
+        join_all(fetches)
             .await
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join("\n");
-        Ok(Output::Text(apply_filter(&combined, filter)))
+            .join("\n"),
+    )
+}
+
+/// Which log to read and how much of it to keep.
+#[derive(Clone, Copy)]
+pub(crate) struct TailRequest<'a> {
+    pub previous: bool,
+    pub tail_lines: i64,
+    pub filter: Option<&'a str>,
+}
+
+pub(crate) struct TailedLog {
+    pub text: String,
+    /// Older text was discarded to stay within the byte budget.
+    pub dropped: bool,
+}
+
+/// One container's log, streamed so that only the newest `max_bytes` of
+/// matching lines are ever held.
+pub(crate) async fn tail_log(
+    ctx: &ClusterClient,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    request: TailRequest<'_>,
+    prefix: &str,
+    max_bytes: usize,
+) -> Result<TailedLog> {
+    let params = LogParams {
+        container: container.map(str::to_string),
+        previous: request.previous,
+        tail_lines: Some(request.tail_lines),
+        ..Default::default()
+    };
+    let stream = pods_api(ctx, namespace)
+        .log_stream(pod_name, &params)
+        .await?;
+    keep_newest(stream, request.filter, prefix, max_bytes).await
+}
+
+// shortcut: one line is buffered whole before it is trimmed; read in chunks if
+// containers ever emit enormous unbroken lines.
+async fn keep_newest(
+    stream: impl AsyncBufRead,
+    filter: Option<&str>,
+    prefix: &str,
+    max_bytes: usize,
+) -> Result<TailedLog> {
+    let mut stream = std::pin::pin!(stream);
+    let needle = filter.map(str::to_lowercase);
+    let mut kept: VecDeque<String> = VecDeque::new();
+    let (mut size, mut dropped) = (0, false);
+    let mut raw = Vec::new();
+    while stream.read_until(b'\n', &mut raw).await? > 0 {
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if needle
+            .as_deref()
+            .is_none_or(|n| line.to_lowercase().contains(n))
+        {
+            let mut entry = format!("{prefix}{line}\n");
+            if entry.len() > max_bytes {
+                let start = (entry.len() - max_bytes..entry.len())
+                    .find(|i| entry.is_char_boundary(*i))
+                    .unwrap_or(entry.len());
+                entry.drain(..start);
+                dropped = true;
+            }
+            size += entry.len();
+            kept.push_back(entry);
+            while size > max_bytes {
+                let Some(old) = kept.pop_front() else { break };
+                size -= old.len();
+                dropped = true;
+            }
+        }
+        raw.clear();
     }
+    Ok(TailedLog {
+        text: kept.into_iter().collect(),
+        dropped,
+    })
+}
+
+pub(crate) struct MatchedLogs {
+    pub text: String,
+    pub dropped: bool,
+    pub succeeded: usize,
+    /// `pod/container: error`, never subject to the line filter.
+    pub failures: Vec<String>,
+}
+
+/// Logs of every pod matching `name_filter`, optionally only one container
+/// name, sharing `max_bytes` equally. `Ok(None)` if no pod matches.
+pub(crate) async fn logs_matching(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name_filter: &str,
+    container: Option<&str>,
+    request: TailRequest<'_>,
+    max_bytes: usize,
+) -> Result<Option<MatchedLogs>> {
+    let pods = list_pods(ctx, namespace).await?;
+    let mut targets = matching_pod_containers(&pods, name_filter);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    if let Some(wanted) = container {
+        targets.retain(|(_, c)| c == wanted);
+        anyhow::ensure!(
+            !targets.is_empty(),
+            "container {wanted:?} not found in pods matching {name_filter:?}"
+        );
+    }
+    let share = max_bytes / targets.len();
+    let mut results = stream::iter(targets.into_iter().map(|(pod, container)| async move {
+        let prefix = format!("{pod}/{container}: ");
+        let result = tail_log(
+            ctx,
+            namespace,
+            &pod,
+            Some(&container),
+            request,
+            &prefix,
+            share,
+        )
+        .await;
+        (prefix, result)
+    }))
+    .buffered(CONCURRENT_LOGS);
+
+    let mut all = MatchedLogs {
+        text: String::new(),
+        dropped: false,
+        succeeded: 0,
+        failures: Vec::new(),
+    };
+    while let Some((prefix, result)) = results.next().await {
+        match result {
+            Ok(log) => {
+                all.succeeded += 1;
+                all.dropped |= log.dropped;
+                all.text.push_str(&log.text);
+            }
+            Err(err) => all.failures.push(format!("{prefix}{err:#}")),
+        }
+    }
+    Ok(Some(all))
+}
+
+pub(crate) async fn pod_log(
+    ctx: &ClusterClient,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    previous: bool,
+) -> Result<String> {
+    let params = LogParams {
+        container: container.map(str::to_string),
+        follow: false,
+        timestamps: false,
+        previous,
+        ..Default::default()
+    };
+    Ok(pods_api(ctx, namespace).logs(pod_name, &params).await?)
 }
 
 /// Fetch one pod/container's log text, turning a fetch error into an inline
@@ -155,14 +334,7 @@ async fn fetch_log(
     container: Option<String>,
     previous: bool,
 ) -> String {
-    let params = LogParams {
-        container,
-        follow: false,
-        timestamps: false,
-        previous,
-        ..Default::default()
-    };
-    match pods_api(ctx, namespace).logs(pod_name, &params).await {
+    match pod_log(ctx, namespace, pod_name, container.as_deref(), previous).await {
         Ok(text) => text,
         Err(err) => format!(
             "<error {} logs for {pod_name}: {err}>",

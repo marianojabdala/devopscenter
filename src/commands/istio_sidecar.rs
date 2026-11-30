@@ -43,6 +43,43 @@ fn pod_inject_override(pod: &Pod) -> String {
         .unwrap_or_else(|| "<none>".into())
 }
 
+pub(crate) async fn check_sidecar(
+    ctx: &ClusterClient,
+    namespace: &str,
+    pod: &Pod,
+) -> Result<Output> {
+    let ns_label = Api::<Namespace>::all(ctx.client())
+        .get_opt(namespace)
+        .await?
+        .map(|ns| namespace_injection_label(&ns))
+        .unwrap_or_else(|| "<namespace not found>".into());
+    let pod_override = pod_inject_override(pod);
+    let injected = has_istio_proxy(pod);
+
+    Ok(Output::table(
+        ["Check", "Value"],
+        vec![
+            ["Namespace istio-injection label".to_string(), ns_label],
+            [
+                "Pod sidecar.istio.io/inject override".to_string(),
+                pod_override,
+            ],
+            [
+                "istio-proxy container present".to_string(),
+                injected.to_string(),
+            ],
+            [
+                "Verdict".to_string(),
+                if injected {
+                    "Injected".into()
+                } else {
+                    "Not injected".into()
+                },
+            ],
+        ],
+    ))
+}
+
 pub struct IstioSidecarCheck {
     pub namespace: String,
 }
@@ -62,36 +99,7 @@ impl Command for IstioSidecarCheck {
         let pods = list_pods(ctx, &self.namespace).await?;
         let (pod, _) = resolve(&pods, selector)?;
 
-        let ns_label = Api::<Namespace>::all(ctx.client())
-            .get_opt(&self.namespace)
-            .await?
-            .map(|ns| namespace_injection_label(&ns))
-            .unwrap_or_else(|| "<namespace not found>".into());
-        let pod_override = pod_inject_override(pod);
-        let injected = has_istio_proxy(pod);
-
-        Ok(Output::table(
-            ["Check", "Value"],
-            vec![
-                ["Namespace istio-injection label".to_string(), ns_label],
-                [
-                    "Pod sidecar.istio.io/inject override".to_string(),
-                    pod_override,
-                ],
-                [
-                    "istio-proxy container present".to_string(),
-                    injected.to_string(),
-                ],
-                [
-                    "Verdict".to_string(),
-                    if injected {
-                        "Injected".into()
-                    } else {
-                        "Not injected".into()
-                    },
-                ],
-            ],
-        ))
+        check_sidecar(ctx, &self.namespace, pod).await
     }
 }
 
