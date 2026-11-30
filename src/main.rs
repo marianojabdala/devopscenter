@@ -6,6 +6,7 @@
 mod commands;
 mod config;
 mod domain;
+mod mcp;
 mod repl;
 mod view;
 
@@ -32,10 +33,6 @@ use commands::{
     search::PodSearch,
     secret::SecretShow,
     summary::NamespaceSummary,
-    views::{
-        CronJobView, DaemonSetView, DeployView, HpaView, IngressView, JobView, NodeDescribe,
-        NodesView, PdbView, PodResourcesView, PvcView, StatefulsetView, TaintsView, UsageView,
-    },
     warnings::Warnings,
     whois::WhoIs,
     Command,
@@ -66,6 +63,25 @@ pub struct Cli {
 enum SubCmd {
     /// List the contexts discovered under the kube dir and exit.
     Contexts,
+    /// Serve the commands as MCP tools (stdio, or HTTP). Read-only unless allowed.
+    Mcp {
+        /// Serve Streamable HTTP on `ip:port` (`:port` = loopback). Needs
+        /// --context and DEVOPSCENTER_MCP_TOKEN.
+        #[arg(long, value_name = "ADDR", requires = "contexts")]
+        http: Option<String>,
+        /// Extra accepted `Host` value, for a proxy or DNS name (repeatable).
+        #[arg(long = "allowed-host", value_name = "HOST", requires = "http")]
+        allowed_hosts: Vec<String>,
+        /// Expose only this context (repeatable). Default: all.
+        #[arg(long = "context", value_name = "NAME")]
+        contexts: Vec<String>,
+        /// Add the create and delete tools.
+        #[arg(long)]
+        allow_write: bool,
+        /// Add the exec tool.
+        #[arg(long)]
+        allow_exec: bool,
+    },
     /// Namespace operations.
     Ns {
         #[arg(long, short)]
@@ -255,10 +271,16 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("install rustls ring crypto provider");
 
+    let mut filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level));
+    if matches!(cli.command, Some(SubCmd::Mcp { .. })) {
+        // Both can log whole payloads (tool results, Secret bodies).
+        for quiet in ["rmcp=warn", "kube_client::client=error"] {
+            filter = filter.add_directive(quiet.parse()?);
+        }
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level)),
-        )
+        .with_env_filter(filter)
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -269,7 +291,7 @@ async fn main() -> Result<()> {
         .kube_dir
         .clone()
         .unwrap_or_else(config::default_kube_dir);
-    let registry = ClusterRegistry::discover(&kube_dir).await?;
+    let mut registry = ClusterRegistry::discover(&kube_dir).await?;
     if registry.is_empty() {
         eprintln!(
             "No usable contexts found under {}. Point --kube-dir at your kubeconfig directory.",
@@ -295,6 +317,29 @@ async fn main() -> Result<()> {
             view::render(&commands::Output::table(["Context", "Source"], rows));
             Ok(())
         }
+        Some(SubCmd::Mcp {
+            http,
+            allowed_hosts,
+            contexts,
+            allow_write,
+            allow_exec,
+        }) => {
+            registry.retain(&contexts)?;
+            let opts = mcp::McpOptions {
+                allow_write,
+                allow_exec,
+                call_timeout: mcp::CALL_TIMEOUT,
+            };
+            let server = mcp::McpServer::new(registry, opts);
+            match http {
+                None => mcp::serve_stdio(server).await,
+                Some(addr) => {
+                    let token = mcp::http::read_token(std::env::var(mcp::http::TOKEN_VAR).ok())?;
+                    let addr = mcp::http::parse_addr(&addr)?;
+                    mcp::http::serve_http(server, addr, token, allowed_hosts).await
+                }
+            }
+        }
         Some(sub) => run_once(&registry, sub).await,
     }
 }
@@ -302,7 +347,7 @@ async fn main() -> Result<()> {
 /// Execute a single subcommand non-interactively.
 async fn run_once(registry: &ClusterRegistry, sub: SubCmd) -> Result<()> {
     let (context, cmd, args): (String, Box<dyn Command>, Vec<String>) = match sub {
-        SubCmd::Contexts => unreachable!("handled by caller"),
+        SubCmd::Contexts | SubCmd::Mcp { .. } => unreachable!("handled by caller"),
         SubCmd::Ns { context, action } => match action {
             NsAction::List => (context, Box::new(NamespacesList), vec!["list".into()]),
             NsAction::Create { name } => (
@@ -477,21 +522,9 @@ async fn run_once(registry: &ClusterRegistry, sub: SubCmd) -> Result<()> {
 }
 
 fn view_by_name(name: &str) -> Option<Box<dyn Command>> {
-    Some(match name {
-        "deploy" => Box::new(DeployView),
-        "stateful" => Box::new(StatefulsetView),
-        "daemonsets" => Box::new(DaemonSetView),
-        "jobs" => Box::new(JobView),
-        "cronjobs" => Box::new(CronJobView),
-        "hpa" => Box::new(HpaView),
-        "pdb" => Box::new(PdbView),
-        "pvc" => Box::new(PvcView),
-        "resources" => Box::new(PodResourcesView),
-        "usage" => Box::new(UsageView),
-        "ingress" => Box::new(IngressView),
-        "nodes" => Box::new(NodesView),
-        "describe-node" => Box::new(NodeDescribe),
-        "taints" => Box::new(TaintsView),
-        _ => return None,
-    })
+    // The CLI has never offered the Istio and canary views.
+    if name.starts_with("istio-") || name == "canary" {
+        return None;
+    }
+    commands::views::view_by_name(name)
 }

@@ -25,6 +25,37 @@ pub(crate) async fn namespace_names(ctx: &ClusterClient) -> Result<Vec<String>> 
         .collect())
 }
 
+/// `Ok(false)` if it already exists.
+pub(crate) async fn create_namespace(ctx: &ClusterClient, name: &str) -> Result<bool> {
+    if namespace_names(ctx).await?.iter().any(|n| n == name) {
+        return Ok(false);
+    }
+    let ns = Namespace {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    api(ctx)
+        .create(&PostParams::default(), &ns)
+        .await
+        .with_context(|| format!("creating namespace {name}"))?;
+    Ok(true)
+}
+
+/// `Ok(false)` if it does not exist.
+pub(crate) async fn delete_namespace(ctx: &ClusterClient, name: &str) -> Result<bool> {
+    if !namespace_names(ctx).await?.iter().any(|n| n == name) {
+        return Ok(false);
+    }
+    api(ctx)
+        .delete(name, &DeleteParams::default())
+        .await
+        .with_context(|| format!("deleting namespace {name}"))?;
+    Ok(true)
+}
+
 /// `ns list` — every namespace, API order.
 pub struct NamespacesList;
 
@@ -61,20 +92,9 @@ impl Command for NamespaceCreate {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: create <namespace>".into()));
         };
-        if namespace_names(ctx).await?.iter().any(|n| n == name) {
+        if !create_namespace(ctx, name).await? {
             return Ok(Output::Text("Namespace already exists!".into()));
         }
-        let ns = Namespace {
-            metadata: ObjectMeta {
-                name: Some(name.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        api(ctx)
-            .create(&PostParams::default(), &ns)
-            .await
-            .with_context(|| format!("creating namespace {name}"))?;
         Ok(Output::Text(format!("namespace/{name} created")))
     }
 }
@@ -96,13 +116,9 @@ impl Command for NamespaceDelete {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: delete <namespace>".into()));
         };
-        if !namespace_names(ctx).await?.iter().any(|n| n == name) {
+        if !delete_namespace(ctx, name).await? {
             return Ok(Output::Text("Namespace doesn't exists!".into()));
         }
-        api(ctx)
-            .delete(name, &DeleteParams::default())
-            .await
-            .with_context(|| format!("deleting namespace {name}"))?;
         Ok(Output::Text(format!(
             "namespace/{name} deletion requested (terminating in the background)"
         )))

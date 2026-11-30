@@ -34,6 +34,19 @@ fn masked_rows(secret: &Secret) -> Vec<[String; 2]> {
     rows
 }
 
+/// `Ok(None)` if there is no such Secret.
+pub(crate) async fn fetch_secret(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Output>> {
+    let api: Api<Secret> = Api::namespaced(ctx.client(), namespace);
+    Ok(api
+        .get_opt(name)
+        .await?
+        .map(|object| Output::table(["Key", "Value"], masked_rows(&object))))
+}
+
 pub struct SecretShow {
     pub namespace: String,
 }
@@ -50,14 +63,10 @@ impl Command for SecretShow {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: secret <name>".into()));
         };
-        let api: Api<Secret> = Api::namespaced(ctx.client(), &self.namespace);
-        let Some(secret) = api.get_opt(name).await? else {
-            return Ok(Output::Text(format!(
-                "Secret {name:?} not found in {}",
-                self.namespace
-            )));
-        };
-        Ok(Output::table(["Key", "Value"], masked_rows(&secret)))
+        let found = fetch_secret(ctx, &self.namespace, name).await?;
+        Ok(found.unwrap_or_else(|| {
+            Output::Text(format!("Secret {name:?} not found in {}", self.namespace))
+        }))
     }
 }
 

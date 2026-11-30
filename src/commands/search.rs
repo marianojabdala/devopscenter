@@ -25,6 +25,17 @@ where
 /// Namespaces (sorted) that contain at least one pod whose name contains
 /// `needle` as a substring.
 pub async fn find_namespaces(ctx: &ClusterClient, needle: &str) -> Result<BTreeSet<String>> {
+    Ok(search_namespaces(ctx, needle).await?.hits)
+}
+
+pub(crate) struct Search {
+    pub hits: BTreeSet<String>,
+    /// Namespaces whose pods could not be listed.
+    pub unreadable: Vec<String>,
+    pub searched: usize,
+}
+
+pub(crate) async fn search_namespaces(ctx: &ClusterClient, needle: &str) -> Result<Search> {
     let ns_api: Api<Namespace> = Api::all(ctx.client());
     let namespaces: Vec<String> = ns_api
         .list(&ListParams::default())
@@ -35,6 +46,8 @@ pub async fn find_namespaces(ctx: &ClusterClient, needle: &str) -> Result<BTreeS
         .filter_map(|n| n.metadata.name)
         .collect();
 
+    let searched = namespaces.len();
+    let mut unreadable = Vec::new();
     let mut hits = BTreeSet::new();
     let mut tasks = FuturesUnordered::new();
     let mut iter = namespaces.into_iter();
@@ -43,16 +56,12 @@ pub async fn find_namespaces(ctx: &ClusterClient, needle: &str) -> Result<BTreeS
         let client = ctx.client();
         async move {
             let api: Api<Pod> = Api::namespaced(client, &name);
-            let names = api
-                .list(&ListParams::default())
-                .await
-                .map(|l| {
-                    l.items
-                        .into_iter()
-                        .filter_map(|p| p.metadata.name)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let names = api.list(&ListParams::default()).await.map(|l| {
+                l.items
+                    .into_iter()
+                    .filter_map(|p| p.metadata.name)
+                    .collect::<Vec<_>>()
+            });
             (name, names)
         }
     };
@@ -63,14 +72,23 @@ pub async fn find_namespaces(ctx: &ClusterClient, needle: &str) -> Result<BTreeS
         }
     }
     while let Some((name, pod_names)) = tasks.next().await {
-        if namespace_matches(pod_names, needle) {
-            hits.insert(name);
+        match pod_names {
+            Ok(names) if namespace_matches(names.clone(), needle) => {
+                hits.insert(name);
+            }
+            Ok(_) => {}
+            Err(_) => unreadable.push(name),
         }
         if let Some(n) = iter.next() {
             tasks.push(spawn_one(n));
         }
     }
-    Ok(hits)
+    unreadable.sort();
+    Ok(Search {
+        hits,
+        unreadable,
+        searched,
+    })
 }
 
 /// `search <substring>`.

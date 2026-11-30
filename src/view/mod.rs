@@ -119,7 +119,7 @@ fn render_table_string(output: &Output, preset: &str) -> String {
     }
 }
 
-fn render_json_string(output: &Output) -> String {
+pub(crate) fn render_json_string(output: &Output) -> String {
     let value = match output {
         Output::Empty => serde_json::Value::Null,
         // A single line reads fine as one `message` string, but a multi-line

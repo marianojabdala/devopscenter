@@ -86,6 +86,17 @@ impl ClusterRegistry {
         Ok(Self { clients })
     }
 
+    /// Drop every context not named in `allowed`; an empty list keeps all.
+    pub fn retain(&mut self, allowed: &[String]) -> Result<()> {
+        if let Some(unknown) = allowed.iter().find(|n| !self.clients.contains_key(*n)) {
+            anyhow::bail!("context {unknown:?} not found");
+        }
+        if !allowed.is_empty() {
+            self.clients.retain(|name, _| allowed.contains(name));
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.clients.is_empty()
     }

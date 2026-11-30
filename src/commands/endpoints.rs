@@ -35,6 +35,32 @@ fn address_rows(addresses: &[EndpointAddress], ready: bool) -> Vec<[String; 4]> 
         .collect()
 }
 
+/// `Ok(None)` if the service has no Endpoints object at all.
+pub(crate) async fn fetch_endpoints(
+    ctx: &ClusterClient,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Output>> {
+    let api: Api<Endpoints> = Api::namespaced(ctx.client(), namespace);
+    let endpoints = match api.get(name).await {
+        Ok(e) => e,
+        Err(kube::Error::Api(status)) if status.code == 404 => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("getting endpoints for {name}"));
+        }
+    };
+
+    let mut rows: Vec<[String; 4]> = Vec::new();
+    for subset in endpoints.subsets.unwrap_or_default() {
+        rows.extend(address_rows(&subset.addresses.unwrap_or_default(), true));
+        rows.extend(address_rows(
+            &subset.not_ready_addresses.unwrap_or_default(),
+            false,
+        ));
+    }
+    Ok(Some(Output::table(["Ready", "IP", "Pod", "Node"], rows)))
+}
+
 pub struct ServiceEndpoints {
     pub namespace: String,
 }
@@ -51,29 +77,13 @@ impl Command for ServiceEndpoints {
         let Some(name) = args.get(1) else {
             return Ok(Output::Text("usage: endpoints <service>".into()));
         };
-        let api: Api<Endpoints> = Api::namespaced(ctx.client(), &self.namespace);
-        let endpoints = match api.get(name).await {
-            Ok(e) => e,
-            Err(kube::Error::Api(status)) if status.code == 404 => {
-                return Ok(no_endpoints(name, &self.namespace));
+        match fetch_endpoints(ctx, &self.namespace, name).await? {
+            Some(Output::Table { rows, .. }) if rows.is_empty() => {
+                Ok(no_endpoints(name, &self.namespace))
             }
-            Err(err) => {
-                return Err(err).with_context(|| format!("getting endpoints for {name}"));
-            }
-        };
-
-        let mut rows: Vec<[String; 4]> = Vec::new();
-        for subset in endpoints.subsets.unwrap_or_default() {
-            rows.extend(address_rows(&subset.addresses.unwrap_or_default(), true));
-            rows.extend(address_rows(
-                &subset.not_ready_addresses.unwrap_or_default(),
-                false,
-            ));
+            Some(table) => Ok(table),
+            None => Ok(no_endpoints(name, &self.namespace)),
         }
-        if rows.is_empty() {
-            return Ok(no_endpoints(name, &self.namespace));
-        }
-        Ok(Output::table(["Ready", "IP", "Pod", "Node"], rows))
     }
 }
 

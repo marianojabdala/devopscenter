@@ -79,6 +79,68 @@ devopscenter view --context prod describe-node my-node-name
 
 Add `--output json` to any of the above for machine-readable output.
 
+## MCP server
+
+`devopscenter mcp` exposes the commands as [MCP](https://modelcontextprotocol.io)
+tools for agents and programs. It is **read-only** unless you say otherwise.
+
+```bash
+devopscenter mcp                                     # stdio, all contexts, read-only
+devopscenter mcp --context staging --allow-write     # one context, create/delete enabled
+
+# Streamable HTTP at http://127.0.0.1:8080/mcp
+export DEVOPSCENTER_MCP_TOKEN="$(openssl rand -hex 32)"
+devopscenter mcp --http :8080 --context staging
+```
+
+Client configuration (stdio):
+
+```json
+{
+  "mcpServers": {
+    "devopscenter": {
+      "command": "devopscenter",
+      "args": ["mcp", "--context", "staging"]
+    }
+  }
+}
+```
+
+HTTP clients send `Authorization: Bearer <token>`.
+
+| Flag | Effect |
+|---|---|
+| `--context <name>` | Expose only this context (repeatable). Required with `--http` |
+| `--allow-write` | Adds `create_namespace`, `delete_namespace`, `delete_pod` |
+| `--allow-exec` | Adds `exec` (not included in `--allow-write`) |
+| `--http <addr>` | `ip:port`, or `:port` for loopback. Needs `DEVOPSCENTER_MCP_TOKEN` (32+ characters) |
+| `--allowed-host <host>` | Extra accepted `Host`/`Origin` host, for a proxy or DNS name |
+
+Pods are named exactly; the `0.0` list positions of the REPL are not accepted.
+Limits: 90 s per call, 256 KiB per result, 500 log lines per container by
+default. Every call writes an `audit` line to stderr; changes and `exec` also
+write an `outcome=started` line first.
+
+### Before exposing it
+
+- There is no TLS. Put a TLS proxy in front of anything that is not loopback,
+  and pass `--allowed-host` with the name clients use (also needed when binding
+  `0.0.0.0`).
+- Anyone holding the token has every permission your kubeconfig user has on the
+  exposed contexts, including delete and exec if enabled. Prefer a
+  least-privilege kubeconfig.
+- Read-only is not harmless: logs, ConfigMaps, events and pod annotations can
+  contain secrets. `secret` itself returns only key names and lengths.
+- `--allow-exec` can read anything the container can, including mounted Secrets.
+- Logs and event messages are untrusted text that may carry instructions aimed
+  at an agent. Be careful combining that with write or exec.
+- `warnings` and `whois` skip namespaces they cannot read, so "permission
+  denied" there looks like "nothing found". `search` and multi-pod `logs` mark
+  such results `[incomplete: ...]`.
+- `exec` output over the limit disconnects the command and reports an error;
+  it may have been interrupted.
+- There is no rate limiting; the cluster-wide tools query everything.
+
 ## Screenshots (from the original Python UI — Rust output is equivalent)
 
 | Contexts | Commands in a context | Namespaces |

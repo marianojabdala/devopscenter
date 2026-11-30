@@ -16,6 +16,7 @@ live-verification record.
 ```bash
 cargo run --                 # interactive REPL
 cargo run -- contexts        # one-shot subcommand (also: ns, pods, logs, search, view)
+cargo run -- mcp             # MCP server over stdio (--http, --allow-write, --allow-exec; see README)
 cargo build --release        # release binary (target/release/devopscenter)
 
 cargo test --all             # unit + CLI integration tests
@@ -56,6 +57,8 @@ src/
                          {L3 namespaces → L4 namespace ops | L3 search | L3 views}; completion,
                          file-backed history, right-hand toolbar
   view/                 Output -> table (comfy-table) or JSON
+  mcp/                  `mcp` subcommand: tool catalog, dispatch, audit, stdio + HTTP transports;
+                        calls the commands' name-addressed functions (never `0.0` pod positions)
 ```
 
 ### Conventions

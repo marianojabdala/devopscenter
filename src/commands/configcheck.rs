@@ -83,6 +83,28 @@ fn references(pod: &Pod) -> BTreeSet<(Kind, String)> {
     refs
 }
 
+pub(crate) async fn check_refs(ctx: &ClusterClient, namespace: &str, pod: &Pod) -> Result<Output> {
+    let refs = references(pod);
+    if refs.is_empty() {
+        return Ok(Output::Text(
+            "This pod references no ConfigMaps or Secrets".into(),
+        ));
+    }
+
+    let cm_api: Api<ConfigMap> = Api::namespaced(ctx.client(), namespace);
+    let secret_api: Api<Secret> = Api::namespaced(ctx.client(), namespace);
+
+    let mut rows: Vec<[String; 3]> = Vec::new();
+    for (kind, name) in refs {
+        let exists = match kind {
+            Kind::ConfigMap => cm_api.get_opt(&name).await?.is_some(),
+            Kind::Secret => secret_api.get_opt(&name).await?.is_some(),
+        };
+        rows.push([kind.label().into(), name, exists.to_string()]);
+    }
+    Ok(Output::table(["Kind", "Name", "Exists"], rows))
+}
+
 pub struct ConfigCheck {
     pub namespace: String,
 }
@@ -101,25 +123,7 @@ impl Command for ConfigCheck {
         };
         let pods = list_pods(ctx, &self.namespace).await?;
         let (pod, _) = resolve(&pods, selector)?;
-        let refs = references(pod);
-        if refs.is_empty() {
-            return Ok(Output::Text(
-                "This pod references no ConfigMaps or Secrets".into(),
-            ));
-        }
-
-        let cm_api: Api<ConfigMap> = Api::namespaced(ctx.client(), &self.namespace);
-        let secret_api: Api<Secret> = Api::namespaced(ctx.client(), &self.namespace);
-
-        let mut rows: Vec<[String; 3]> = Vec::new();
-        for (kind, name) in refs {
-            let exists = match kind {
-                Kind::ConfigMap => cm_api.get_opt(&name).await?.is_some(),
-                Kind::Secret => secret_api.get_opt(&name).await?.is_some(),
-            };
-            rows.push([kind.label().into(), name, exists.to_string()]);
-        }
-        Ok(Output::table(["Kind", "Name", "Exists"], rows))
+        check_refs(ctx, &self.namespace, pod).await
     }
 }
 
