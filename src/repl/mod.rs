@@ -99,7 +99,7 @@ impl Session {
         self.candidates.set(words.iter().copied());
         match self.editor.read_line(prompt) {
             Ok(Signal::Success(buffer)) => Line::Text(buffer),
-            Ok(Signal::CtrlC) => Line::Interrupted,
+            Ok(Signal::CtrlC(_)) => Line::Interrupted,
             Ok(Signal::CtrlD) => Line::Eof,
             Ok(_) => Line::Interrupted,
             Err(_) => Line::Eof,
